@@ -1,0 +1,23 @@
+{
+  "name": "ticket-expire-ics",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node --no-warnings --experimental-sqlite dist/cli.js",
+    "dev": "node --no-warnings --experimental-sqlite --import tsx src/cli.ts",
+    "init-db": "npm run build && node --no-warnings --experimental-sqlite dist/cli.js init-db",
+    "seed-sample": "npm run build && node --no-warnings --experimental-sqlite dist/cli.js seed-sample",
+    "generate": "npm run build && node --no-warnings --experimental-sqlite dist/cli.js generate",
+    "serve": "npm run build && node --no-warnings --experimental-sqlite dist/cli.js serve"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
