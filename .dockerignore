@@ -1,0 +1,9 @@
+node_modules
+dist
+data
+.git
+.DS_Store
+*.sqlite
+*.sqlite-*
+*.ics
+npm-debug.log*

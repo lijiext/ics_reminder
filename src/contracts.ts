@@ -16,6 +16,11 @@ export class ContractRepository {
   constructor(databasePath: string) {
     fs.mkdirSync(path.dirname(databasePath), { recursive: true });
     this.db = new DatabaseSync(databasePath);
+    this.db.exec(`
+      PRAGMA foreign_keys = ON;
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+    `);
   }
 
   initialize(): void {
@@ -28,7 +33,8 @@ export class ContractRepository {
         reminder_days_before INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'active',
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CHECK (reminder_days_before >= 0)
       );
 
       CREATE INDEX IF NOT EXISTS idx_contracts_status_expires_at
@@ -55,7 +61,9 @@ export class ContractRepository {
   }
 
   seedSampleData(referenceDate = new Date()): void {
-    const count = this.db.prepare("SELECT COUNT(*) AS count FROM contracts").get() as { count: number };
+    const count = this.db.prepare("SELECT COUNT(*) AS count FROM contracts").get() as {
+      count: number;
+    };
     if (count.count > 0) {
       return;
     }
@@ -289,11 +297,24 @@ function mapContractRow(row: ContractRow): Contract {
 
 function normalizeIncomingPayload(payload: unknown): IncomingContract[] {
   const rawItems = extractItems(payload);
+  if (rawItems.length === 0) {
+    throw new Error("Webhook payload must contain at least one item");
+  }
+
+  if (rawItems.length > 5000) {
+    throw new Error("Webhook payload cannot contain more than 5000 items");
+  }
+
   const seenIds = new Set<string>();
 
   return rawItems.map((item, index) => {
     const record = asRecord(item, `items[${index}]`);
-    const id = getRequiredString(record, ["id", "contractId", "ticketId", "workOrderId"], `items[${index}].id`);
+    const id = getRequiredString(
+      record,
+      ["id", "contractId", "ticketId", "workOrderId"],
+      `items[${index}].id`,
+      128
+    );
 
     if (seenIds.has(id)) {
       throw new Error(`Duplicate contract id in webhook payload: ${id}`);
@@ -303,12 +324,14 @@ function normalizeIncomingPayload(payload: unknown): IncomingContract[] {
     const userName = getRequiredString(
       record,
       ["userName", "user_name", "username", "user", "customerName"],
-      `items[${index}].userName`
+      `items[${index}].userName`,
+      200
     );
     const expiresAtText = getRequiredString(
       record,
       ["expiresAt", "expires_at", "expireTime", "expire_time", "expiredAt", "dueAt", "due_at"],
-      `items[${index}].expiresAt`
+      `items[${index}].expiresAt`,
+      100
     );
     const expiresAt = new Date(expiresAtText);
     if (Number.isNaN(expiresAt.getTime())) {
@@ -318,7 +341,8 @@ function normalizeIncomingPayload(payload: unknown): IncomingContract[] {
     const description = getRequiredString(
       record,
       ["description", "summary", "brief", "remark", "content"],
-      `items[${index}].description`
+      `items[${index}].description`,
+      2000
     );
     const reminderDaysBefore = getOptionalInteger(
       record,
@@ -354,7 +378,9 @@ function extractItems(payload: unknown): unknown[] {
     }
   }
 
-  throw new Error("Webhook payload must be an array or an object with contracts, tickets, items, or data array");
+  throw new Error(
+    "Webhook payload must be an array or an object with contracts, tickets, items, or data array"
+  );
 }
 
 function asRecord(value: unknown, name: string): Record<string, unknown> {
@@ -365,18 +391,32 @@ function asRecord(value: unknown, name: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function getRequiredString(record: Record<string, unknown>, keys: string[], fieldName: string): string {
+function getRequiredString(
+  record: Record<string, unknown>,
+  keys: string[],
+  fieldName: string,
+  maxLength: number
+): string {
   for (const key of keys) {
     const value = record[key];
     if (typeof value === "string" && value.trim() !== "") {
-      return value.trim();
+      return normalizeString(value, fieldName, maxLength);
     }
     if (typeof value === "number" && Number.isFinite(value)) {
-      return String(value);
+      return normalizeString(String(value), fieldName, maxLength);
     }
   }
 
   throw new Error(`Missing required field: ${fieldName}`);
+}
+
+function normalizeString(value: string, fieldName: string, maxLength: number): string {
+  const normalized = value.trim();
+  if (normalized.length > maxLength) {
+    throw new Error(`${fieldName} must be ${maxLength} characters or fewer`);
+  }
+
+  return normalized;
 }
 
 function getOptionalInteger(

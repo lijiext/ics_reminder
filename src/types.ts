@@ -24,6 +24,11 @@ export interface AppConfig {
   host: string;
   port: number;
   calendarName: string;
+  webhookSecret?: string;
+  calendarToken?: string;
+  adminToken?: string;
+  corsOrigin?: string;
+  maxBodyBytes: number;
 }
 
 export interface IncomingContract {

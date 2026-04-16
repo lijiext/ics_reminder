@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --no-warnings --experimental-sqlite --test test/*.test.mjs",
     "start": "node --no-warnings --experimental-sqlite dist/cli.js",
     "dev": "node --no-warnings --experimental-sqlite --import tsx src/cli.ts",
     "init-db": "npm run build && node --no-warnings --experimental-sqlite dist/cli.js init-db",

@@ -1,37 +1,49 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import { AddressInfo } from "node:net";
 import { buildContractExpiryCalendar } from "./ics.js";
 import { AppConfig } from "./types.js";
 import { ContractRepository } from "./contracts.js";
 
-const maxBodyBytes = 5 * 1024 * 1024;
+class HttpError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
 
 export function startServer(config: AppConfig): http.Server {
   const server = http.createServer(async (request, response) => {
-    const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
+    const url = new URL(
+      request.url ?? "/",
+      `http://${request.headers.host ?? "localhost"}`
+    );
 
     if (request.method === "OPTIONS") {
-      response.writeHead(204, corsHeaders());
+      response.writeHead(204, corsHeaders(config));
       response.end();
       return;
     }
 
     if (request.method === "GET" && url.pathname === "/health") {
-      response.writeHead(200, jsonHeaders());
-      response.end(JSON.stringify({ ok: true }));
+      sendJson(response, config, 200, { ok: true });
       return;
     }
 
     if (request.method === "POST" && isWebhookPath(url.pathname)) {
       try {
-        const payload = await readJsonBody(request);
-        const source = url.searchParams.get("source")
-          ?? request.headers["x-webhook-source"]?.toString()
-          ?? "default";
+        requireSecret(request, config.webhookSecret, "x-webhook-secret");
+        const payload = await readJsonBody(request, config.maxBodyBytes);
+        const source = normalizeSource(
+          url.searchParams.get("source")
+            ?? request.headers["x-webhook-source"]?.toString()
+            ?? "default"
+        );
         const result = syncWebhookPayload(config, payload, source);
 
-        response.writeHead(200, jsonHeaders());
-        response.end(JSON.stringify({
+        sendJson(response, config, 200, {
           ok: true,
           snapshotId: result.snapshotId,
           itemCount: result.itemCount,
@@ -39,56 +51,81 @@ export function startServer(config: AppConfig): http.Server {
           modified: result.modified.length,
           deleted: result.deleted.length,
           changes: result
-        }));
+        });
       } catch (error) {
-        response.writeHead(400, jsonHeaders());
-        response.end(JSON.stringify({
+        const statusCode = getErrorStatusCode(error, 400);
+        sendJson(response, config, statusCode, {
           ok: false,
-          error: error instanceof Error ? error.message : "Invalid webhook payload"
-        }));
+          error: getPublicErrorMessage(error, "Invalid webhook payload")
+        });
       }
       return;
     }
 
     if (request.method === "GET" && url.pathname === "/sync-logs") {
       try {
+        requireSecret(
+          request,
+          config.adminToken,
+          "x-admin-token",
+          url.searchParams.get("token")
+        );
         const limit = parseLimit(url.searchParams.get("limit"));
         const logs = loadSyncLogs(config, limit);
-        response.writeHead(200, jsonHeaders());
-        response.end(JSON.stringify({ ok: true, logs }));
+        sendJson(response, config, 200, { ok: true, logs });
       } catch (error) {
-        response.writeHead(500, jsonHeaders());
-        response.end(JSON.stringify({
+        const statusCode = getErrorStatusCode(error, 500);
+        sendJson(response, config, statusCode, {
           ok: false,
-          error: error instanceof Error ? error.message : "Unknown error"
-        }));
+          error: getPublicErrorMessage(error, "Unable to load sync logs")
+        });
       }
       return;
     }
 
     if (request.method === "GET" && url.pathname === "/contracts.ics") {
       try {
+        requireSecret(
+          request,
+          config.calendarToken,
+          "x-calendar-token",
+          url.searchParams.get("token")
+        );
         const calendar = loadCalendar(config);
         response.writeHead(200, {
-          ...corsHeaders(),
+          ...securityHeaders(),
+          ...corsHeaders(config),
           "content-type": "text/calendar; charset=utf-8",
           "cache-control": "no-store",
           "content-disposition": 'inline; filename="contracts.ics"'
         });
         response.end(calendar);
       } catch (error) {
-        response.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
-        response.end(error instanceof Error ? error.message : "Unknown error");
+        const statusCode = getErrorStatusCode(error, 500);
+        sendText(
+          response,
+          config,
+          statusCode,
+          getPublicErrorMessage(error, "Unable to build calendar")
+        );
       }
       return;
     }
 
-    response.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
-    response.end("Not found. Use POST /webhook/contracts, POST /webhook/tickets, GET /contracts.ics, GET /sync-logs, or GET /health.");
+    sendText(
+      response,
+      config,
+      404,
+      "Not found. Use POST /webhook/contracts, POST /webhook/tickets, GET /contracts.ics, GET /sync-logs, or GET /health."
+    );
   });
 
   server.on("error", (error) => {
-    console.error(error instanceof Error ? `Failed to start ICS service: ${error.message}` : error);
+    console.error(
+      error instanceof Error
+        ? `Failed to start ICS service: ${error.message}`
+        : error
+    );
     process.exitCode = 1;
   });
 
@@ -135,15 +172,44 @@ function loadSyncLogs(config: AppConfig, limit: number): unknown[] {
   }
 }
 
-function readJsonBody(request: http.IncomingMessage): Promise<unknown> {
+function readJsonBody(
+  request: http.IncomingMessage,
+  maxBodyBytes: number
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    const contentType = request.headers["content-type"] ?? "";
+    if (!contentType.toLowerCase().includes("application/json")) {
+      reject(new HttpError(415, "content-type must be application/json"));
+      return;
+    }
+
+    const contentLength = request.headers["content-length"];
+    if (contentLength) {
+      const parsed = Number.parseInt(contentLength, 10);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        reject(new HttpError(400, "Invalid content-length header"));
+        return;
+      }
+
+      if (parsed > maxBodyBytes) {
+        reject(bodyTooLargeError(maxBodyBytes));
+        return;
+      }
+    }
+
     const chunks: Buffer[] = [];
     let size = 0;
+    let rejected = false;
 
     request.on("data", (chunk: Buffer) => {
+      if (rejected) {
+        return;
+      }
+
       size += chunk.length;
       if (size > maxBodyBytes) {
-        reject(new Error(`Request body is too large. Limit is ${maxBodyBytes} bytes.`));
+        rejected = true;
+        reject(bodyTooLargeError(maxBodyBytes));
         request.destroy();
         return;
       }
@@ -152,10 +218,14 @@ function readJsonBody(request: http.IncomingMessage): Promise<unknown> {
     });
 
     request.on("end", () => {
+      if (rejected) {
+        return;
+      }
+
       try {
         const text = Buffer.concat(chunks).toString("utf8");
         if (text.trim() === "") {
-          throw new Error("Request body must not be empty");
+          throw new HttpError(400, "Request body must not be empty");
         }
         resolve(JSON.parse(text) as unknown);
       } catch (error) {
@@ -180,17 +250,140 @@ function parseLimit(value: string | null): number {
   return parsed;
 }
 
-function jsonHeaders(): http.OutgoingHttpHeaders {
+function bodyTooLargeError(maxBodyBytes: number): HttpError {
+  return new HttpError(413, `Request body is too large. Limit is ${maxBodyBytes} bytes.`);
+}
+
+function normalizeSource(source: string): string {
+  const normalized = source.trim();
+  if (normalized === "") {
+    return "default";
+  }
+
+  if (normalized.length > 100) {
+    throw new HttpError(400, "source must be 100 characters or fewer");
+  }
+
+  return normalized;
+}
+
+function requireSecret(
+  request: http.IncomingMessage,
+  expectedSecret: string | undefined,
+  headerName: string,
+  queryToken?: string | null
+): void {
+  if (!expectedSecret) {
+    return;
+  }
+
+  const actualSecret = queryToken
+    ?? getBearerToken(request.headers.authorization)
+    ?? request.headers[headerName]?.toString();
+
+  if (!actualSecret || !secretsEqual(actualSecret, expectedSecret)) {
+    throw new HttpError(401, "Unauthorized");
+  }
+}
+
+function getBearerToken(authorization: string | undefined): string | undefined {
+  if (!authorization) {
+    return undefined;
+  }
+
+  const [scheme, token] = authorization.split(" ");
+  return scheme?.toLowerCase() === "bearer" && token ? token : undefined;
+}
+
+function secretsEqual(actual: string, expected: string): boolean {
+  const actualHash = crypto.createHash("sha256").update(actual).digest();
+  const expectedHash = crypto.createHash("sha256").update(expected).digest();
+  return crypto.timingSafeEqual(actualHash, expectedHash);
+}
+
+function sendJson(
+  response: http.ServerResponse,
+  config: AppConfig,
+  statusCode: number,
+  body: unknown
+): void {
+  response.writeHead(statusCode, jsonHeaders(config));
+  response.end(JSON.stringify(body));
+}
+
+function sendText(
+  response: http.ServerResponse,
+  config: AppConfig,
+  statusCode: number,
+  body: string
+): void {
+  response.writeHead(statusCode, {
+    ...securityHeaders(),
+    ...corsHeaders(config),
+    "content-type": "text/plain; charset=utf-8"
+  });
+  response.end(body);
+}
+
+function getErrorStatusCode(error: unknown, fallback: number): number {
+  if (error instanceof HttpError) {
+    return error.statusCode;
+  }
+
+  if (isValidationError(error)) {
+    return 400;
+  }
+
+  return fallback;
+}
+
+function getPublicErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof HttpError || isValidationError(error)) {
+    return error instanceof Error ? error.message : fallback;
+  }
+
+  return fallback;
+}
+
+function isValidationError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+
+  return /^(Duplicate|Invalid|Missing|required|Webhook|reminderDaysBefore)/.test(error.message);
+}
+
+function jsonHeaders(config: AppConfig): http.OutgoingHttpHeaders {
   return {
-    ...corsHeaders(),
+    ...securityHeaders(),
+    ...corsHeaders(config),
     "content-type": "application/json; charset=utf-8"
   };
 }
 
-function corsHeaders(): http.OutgoingHttpHeaders {
+function securityHeaders(): http.OutgoingHttpHeaders {
   return {
-    "access-control-allow-origin": "*",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer"
+  };
+}
+
+function corsHeaders(config: AppConfig): http.OutgoingHttpHeaders {
+  if (!config.corsOrigin) {
+    return {};
+  }
+
+  return {
+    "access-control-allow-origin": config.corsOrigin,
     "access-control-allow-methods": "GET,POST,OPTIONS",
-    "access-control-allow-headers": "content-type,x-webhook-source"
+    "access-control-allow-headers": [
+      "authorization",
+      "content-type",
+      "x-admin-token",
+      "x-calendar-token",
+      "x-webhook-secret",
+      "x-webhook-source"
+    ].join(","),
+    "vary": "origin"
   };
 }
